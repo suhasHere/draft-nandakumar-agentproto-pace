@@ -38,6 +38,7 @@ author:
 
 normative:
   RFC6234:
+  RFC9162:
   RFC7515:
   RFC7519:
   RFC7800:
@@ -661,6 +662,11 @@ A dialog context contains the following fields:
 * `alternate_controller_id`: An optional participant identifier of an
   active participant that may take over as controller
   ({{controller-transfer}}).
+* `prev`: The context hash of the context at the previous generation
+  ({{dialog-history}}). It is present in every context after generation
+  0, so the contexts of a dialog form a hash chain.
+* `log_roots`: An optional list of log roots, each committing to the
+  entries of one reliable flow up to a position ({{log-roots}}).
 
 The context is encoded as a JSON object:
 
@@ -683,7 +689,9 @@ expiration, `parent_dialog_ids` is omitted when the dialog was not
 opened from another dialog or when the controller withholds it
 (above), `related_dialogs` is omitted when there are none, and
 `alternate_controller_id` is omitted
-when no alternate is designated. A context snapshot MUST contain every other
+when no alternate is designated, `prev` is omitted only at generation
+0, and `log_roots` is omitted when the controller commits to no
+log entries. A context snapshot MUST contain every other
 member,
 including participants whose states are `left`, `rejected`, or
 `revoked`. A controller MUST NOT remove a participant from a later
@@ -766,7 +774,7 @@ PACE defines the following control operations:
 | OPEN | Controller | 0 | Creates a pending dialog and identifies invitees. |
 | ACCEPT | Participant or invitee | Current | Accepts an invitation or a parameter proposal. |
 | REJECT | Participant or invitee | Current | Rejects an invitation or a parameter proposal. |
-| UPDATE | Controller | Next | Replaces the participant set, expiration, or controller. |
+| UPDATE | Controller | Next | Replaces the participant set, expiration, controller, or log roots. |
 | JOIN_REQUEST | Prospective participant | Latest known, or 0 | Requests admission to an existing dialog. |
 | LEAVE | Participant | Current | Leaves the dialog. The controller records the participant as left. |
 | DECLARE | Participant | Current | Declares the sender's own descriptors, or its observations of others ({{declare}}). |
@@ -857,6 +865,54 @@ partial updates. Other operations carry the current generation
 * Receivers use the message identifier and generation to detect
   duplicates and stale messages. Reprocessing a duplicate operation
   MUST NOT repeat its side effects.
+
+### Dialog History {#dialog-history}
+
+A dialog moves through a sequence of contexts, one per generation,
+each committed by the controller and accepted by the participants.
+Chaining these contexts by hash makes the sequence a verifiable
+history. Every participant can check that the history it holds is the
+one others hold, and an auditor given the latest context can check any
+earlier one against it.
+
+The context hash of a context is the SHA-256 {{RFC6234}} digest of its
+JSON Canonicalization Scheme serialization {{RFC8785}}, encoded as
+base64url without padding.
+
+* In each context after generation 0, the controller MUST set `prev`
+  to the context hash of the context at the previous generation.
+* A receiver MUST check that `prev` equals the context hash of the
+  context it accepted at the previous generation. If it does not, the
+  receiver MUST NOT accept the context, MUST send ERROR
+  `history-mismatch`, and resynchronizes with STATE_REQUEST.
+* A receiver that missed generations retrieves the missing controller
+  messages from the controller's control flow, as the binding defines,
+  and checks the chain across them. If it cannot retrieve them, it MAY
+  accept the current context and records that the chain is unverified
+  between the two generations.
+* ACCEPT, REJECT, LEAVE, DECLARE, CANCEL, STATE_REQUEST, and
+  LOG_STATUS carry `context_hash`, the context hash of the latest
+  context the sender accepted. It is REQUIRED on ACCEPT and RECOMMENDED
+  on the others. A participant that receives a `context_hash` for a
+  generation it has accepted, and that differs from its own, sends
+  ERROR `history-mismatch` to the sender and to the controller.
+
+Because every participant of a multi-party dialog receives the other
+participants' control messages, these echoes let each participant
+detect, without an out-of-band exchange, a controller that showed
+different participants different contexts at one generation. Two
+contexts that the controller signed for the same `dialog_id` and
+generation, with different context hashes, prove such a fork, unless
+one is a takeover by the alternate named in the context before it
+({{controller-transfer}}). A participant that holds such a pair MUST
+NOT act on later state changes from that controller and SHOULD hand
+both signed messages to the deployment's evidence mechanism
+({{records}}).
+
+Each participant keeps the context hashes it accepted for as long as
+it can resume the dialog. The context hash of a TERMINATE context
+commits to the whole history of the dialog's participants, controllers,
+and lifetime, and, through `log_roots`, to its log.
 
 ## Participants {#participants}
 
@@ -1534,6 +1590,7 @@ separately ({{Section 6.1.5 of ARCH}}).
 | `scope-exceeded` | The operation exceeds or contradicts the scope delegated to the sender. |
 | `policy-rejected` | Local policy refuses the operation, such as a join. |
 | `delegation-cycle` | The delegation chain or dialog lineage contains a cycle ({{delegation}}). |
+| `history-mismatch` | The sender's dialog history or log root differs from the receiver's ({{dialog-history}}, {{log-roots}}). |
 | `dialog-terminated` | The dialog is terminated or expired. |
 | `participant-revoked` | The sender has been revoked from the dialog. |
 | `validation-failed` | The operation was refused because it could cause unintended or irreversible effects. |
@@ -1628,6 +1685,8 @@ Control messages also carry the following type-specific members:
   `irreversible`, or `unknown`.
 * `last_accepted_generation`: The highest generation the sender has
   accepted from the controller, or -1 if it has accepted none.
+* `context_hash`: The context hash of the latest context the sender
+  accepted ({{dialog-history}}).
 * `reason`: One of the values in {{table-error-reasons}}.
 * `positions`: A list of objects, each with `sender_id`, `flow`, and
   `accepted`, giving the accepted position for one flow
@@ -1639,7 +1698,7 @@ Each type requires the members listed below:
 | Type | Required type-specific members |
 |---|---|
 | OPEN | `context` |
-| ACCEPT | `in_reply_to` |
+| ACCEPT | `in_reply_to`, `context_hash` |
 | REJECT | `in_reply_to`; `reason` optional |
 | UPDATE | `context` |
 | JOIN_REQUEST | none |
@@ -1822,6 +1881,48 @@ range, or MUST state that it does not support rehydration.
 
 LOG_STATUS does not change the dialog context and does not advance
 the generation. A participant MUST NOT include log content in it.
+
+### Log Roots {#log-roots}
+
+The controller can commit the dialog's log to its history, so that
+the latest context hash covers what was said as well as who was
+present. Each checkpoint covers one reliable flow and is a Merkle tree
+root, so that a single entry can later be proved to be in the dialog
+without disclosing the others.
+
+* The entry hash of a log entry is the SHA-256 {{RFC6234}} digest of
+  the JSON Canonicalization Scheme serialization {{RFC8785}} of an
+  object with the entry's `sender_id`, `flow`, and `position`, and
+  `content`, the base64url-encoded SHA-256 digest of the entry's
+  content as the binding defines it.
+* The flow root of a flow up to a position is the Merkle Tree Hash of
+  {{Section 2.1.1 of RFC9162}} over the entry hashes of that flow's
+  entries, in position order, from its first entry up to and including
+  that position.
+* A log root in `log_roots` is an object with `sender_id`, `flow`,
+  `position`, `size`, the number of entries covered, and `root`, the
+  base64url-encoded flow root.
+
+The controller MAY include `log_roots` in any UPDATE, and SHOULD
+include it in TERMINATE for every reliable flow it consumes, so that
+the final context hash commits to the dialog's complete record.
+Entries in `loss-tolerant` flows are not covered.
+
+A participant that consumes a flow named in `log_roots`, and the
+participant that sends it, compute the flow root over the entries they
+hold. If it differs, the participant sends ERROR `history-mismatch`
+naming the flow in `target`. A sender thereby detects its own flow
+being misattributed.
+
+An inclusion proof ({{Section 2.1.3 of RFC9162}}) against a log root
+in a signed context shows that one entry, such as an authorization
+checkpoint {{PACE-AUTHZ}} or a SEGMENT, is in the dialog, without
+disclosing other entries. A consistency proof ({{Section 2.1.4 of
+RFC9162}}) shows that a later log root of a flow extends an earlier
+one. The content of a segment
+is exchanged in its own dialog ({{segments}}), which has its own
+history; the parent's log root covers only the SEGMENT entries that
+announce it.
 
 # MOQT Binding {#moqt-binding}
 
@@ -2798,23 +2899,26 @@ Replay:
   them, unless the dialog log delivers the message at a position the
   receiver has not yet accepted ({{log-replay}}).
 
-> **Editor's note:** A host or relay cannot forge controller messages,
-> but a dishonest controller could sign two different messages at the
-> same generation and send each to different participants. Controller
-> messages could carry `prev`, a hash of the previous generation's
-> context, so that participants comparing their chains, through the
-> controller or out of band, detect such a fork. Feedback is welcome
-> on whether this is needed.
+Forks:
+: A host or relay cannot forge controller messages, but a dishonest
+  controller could sign two different contexts at the same generation
+  and send each to different participants. The hash chain of contexts
+  and the `context_hash` echoes detect this ({{dialog-history}}).
 
 ### Records and Provenance {#records}
 
 Relays forward control messages unchanged, but transport security
-authenticates only the adjacent hop, and PACE defines no audit data
-structures. A deployment that requires control messages and content to
-be attributable end to end, with records that parties other than the
-operator can check, adds an evidence mechanism of its choice; PACE
-does not mandate one and its messages are unchanged by it. What such a
-mechanism records for delegations and approvals is described in
+authenticates only the adjacent hop. PACE makes a dialog's own record
+tamper-evident: controller messages are signed, contexts form a hash
+chain ({{dialog-history}}), and log roots commit the log to that
+chain ({{log-roots}}). Participants can therefore detect a
+rewritten or forked history among themselves. They cannot detect a
+history that every participant, including the controller, agrees to
+rewrite later. A deployment that needs records that parties other than
+the participants can check adds an evidence mechanism that anchors
+context hashes with independent witnesses; anchoring the hash of the
+latest context covers every earlier context and log root. What such
+a mechanism records for delegations and approvals is described in
 PACE Authorization ({{delegation-approval}}); TRAIL {{TRAIL}} is one example of such a mechanism.
 
 ## Agent Discovery {#agent-discovery}
@@ -3522,6 +3626,16 @@ or its controller is reachable.
 Controller takeover ({{controller-transfer}}) lets the alternate
 change the participant set. Participants accept it only from the
 designated alternate with verified credentials.
+
+The hash chain of contexts detects a controller that shows different
+participants different histories only if participants exchange
+`context_hash` values ({{dialog-history}}). In a two-party dialog
+there is only one other participant, so no fork between participants
+can arise; a history that both parties later agree to rewrite is
+detectable only by an external witness ({{records}}). A log root commits to digests of content; an
+auditor given an entry hash can confirm a guess of low-entropy
+content, so a participant discloses an inclusion proof only to parties
+that may learn the entry.
 
 Threats specific to delegation and action approval, such as approval
 spoofing by an intermediate agent and confused deputies, are
