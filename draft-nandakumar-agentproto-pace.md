@@ -50,10 +50,8 @@ normative:
     - ins: S. Nandakumar
     - ins: C. Jennings
     seriesinfo:
-      Internet-Draft: draft-nandakumar-wimse-wpt-message-binding-00
+      Internet-Draft: draft-nandakumar-wimse-wpt-message-binding-01
     target: https://datatracker.ietf.org/doc/draft-nandakumar-wimse-wpt-message-binding/
-  RFC2119:
-  RFC8174:
   RFC9000:
   RFC9846:
   RFC8259:
@@ -263,7 +261,8 @@ first part realizes the Agentic Dialog Management block
 ({{Section 6.1 of ARCH}}), and the second is the MOQT profile corresponding
 to {{Section 9.1 of ARCH}}.
 
-The dialog context consists of identifiers and lifecycle state only.
+The dialog context consists of identifiers, lifecycle state, and hash
+commitments to its history and log.
 Content exchanged with AI models, such as conversation memory,
 retrieved documents, or prompts, is not part of it.
 The content is opaque to PACE, the MOQT binding carries it on content
@@ -319,9 +318,11 @@ PACE addresses the following goals.
 * Privacy: Mitigations for linkage through persistent dialog and
   participant identifiers ({{privacy}}).
 
-PACE does not define trust frameworks,
-authorization protocols, or audit data structures; deployments use
-existing mechanisms, and auditing systems can use dialog identifiers.
+PACE does not define trust frameworks or authorization protocols. It
+makes a dialog's history tamper-evident ({{dialog-history}},
+{{log-roots}}) but does not define evidence services; deployments use
+existing mechanisms, and auditing systems can use dialog identifiers
+and context hashes.
 The authority agents exercise in a dialog, delegating work and
 approving single actions, is specified in PACE Authorization
 {{PACE-AUTHZ}}.
@@ -343,11 +344,19 @@ Dialog:
   supports both cascaded and multi-party dialogs ({{topologies}}).
 
 Dialog context:
-: The identifiers and lifecycle state needed to correlate and
-  maintain a dialog ({{dialog-context}}). The dialog context does not
+: The identifiers, lifecycle state, and history commitments needed to
+  correlate and maintain a dialog ({{dialog-context}}). The dialog context does not
   include content exchanged with AI models, such as conversation
   memory, retrieved documents, prompts, or media payloads. It
   corresponds to the meta-data of the {{ARCH}} dialog context.
+
+Context hash:
+: The SHA-256 digest of a dialog context's canonical form, which
+  chains each context to the one before it ({{dialog-history}}).
+
+Log root:
+: A Merkle tree root that a context carries to commit to the entries
+  of one flow up to a position ({{log-roots}}).
 
 Log:
 : The content of a dialog: the inputs and outputs its participants
@@ -647,7 +656,10 @@ A dialog context contains the following fields:
   ({{lifecycle-propagation}}) and cancellation ({{cancellation}}) from
   that local link. Participants of such a dialog cannot detect a
   cycle in the dialog lineage; they rely on the delegation chain in
-  `credentials` for cycle detection ({{delegation}}).
+  `credentials` for cycle detection ({{delegation}}). Every
+  participant receives the same context at a given generation
+  ({{dialog-history}}), so a controller that withholds entries
+  withholds them from the context it sends to all participants.
 * `related_dialogs`: An optional list of objects, each with a
   `dialog_id` and a `relation`, set by the controller in OPEN and
   unchanged after it. `relation` is `follow-up` (the dialog carries
@@ -690,7 +702,7 @@ opened from another dialog or when the controller withholds it
 (above), `related_dialogs` is omitted when there are none, and
 `alternate_controller_id` is omitted
 when no alternate is designated, `prev` is omitted only at generation
-0, and `log_roots` is omitted when the controller commits to no
+0, and `log_roots` is omitted until the controller first commits to
 log entries. A context snapshot MUST contain every other
 member,
 including participants whose states are `left`, `rejected`, or
@@ -779,14 +791,14 @@ PACE defines the following control operations:
 | LEAVE | Participant | Current | Leaves the dialog. The controller records the participant as left. |
 | DECLARE | Participant | Current | Declares the sender's own descriptors, or its observations of others ({{declare}}). |
 | REVOKE | Controller | Next | Revokes a participant's propagation relationship. |
-| TERMINATE | Controller | Next | Ends the dialog. |
+| TERMINATE | Controller | Next | Ends the dialog; can carry final log roots. |
 | SEGMENT | Controller | Current | Starts or ends a segment ({{segments}}). |
 | CANCEL | Any participant | Current | Asks receivers to stop work started by the sender's earlier input ({{cancellation}}). |
 | CANCEL_ACK | Any participant | Current | Reports the outcome of a CANCEL. |
 | STATE_REQUEST | Participant | Current | Requests the current context after a gap or reconnection. |
 | STATE | Controller | Current | Supplies a complete context snapshot. |
 | LOG_STATUS | Any participant | Current | Reports accepted log positions, or answers such a report ({{log-replay}}). |
-| ERROR | Any participant | Current | Reports that an operation was not applied, and why. |
+| ERROR | Any participant | Current | Reports that an operation was not applied, or that histories differ, and why. |
 {: #table-control-ops title="Control Operations"}
 
 ### Participant States {#participant-states}
@@ -858,7 +870,8 @@ partial updates. Other operations carry the current generation
   lower than the latest generation it accepted, with ERROR
   `stale-generation`.
 * If a receiver sees a generation greater than the next expected one,
-  it MUST send STATE_REQUEST and MUST NOT infer the missing changes.
+  it MUST send STATE_REQUEST, retrieve the missing generations where it
+  can ({{dialog-history}}), and MUST NOT infer the missing changes.
 * A prospective participant does not yet track the dialog, so its
   JOIN_REQUEST carries the latest generation it knows, or 0. The
   controller does not reject a JOIN_REQUEST as stale.
@@ -881,38 +894,47 @@ base64url without padding.
 
 * In each context after generation 0, the controller MUST set `prev`
   to the context hash of the context at the previous generation.
-* A receiver MUST check that `prev` equals the context hash of the
-  context it accepted at the previous generation. If it does not, the
-  receiver MUST NOT accept the context, MUST send ERROR
-  `history-mismatch`, and resynchronizes with STATE_REQUEST.
+* A receiver that holds the context at the previous generation MUST
+  check that `prev` equals its context hash. If it does not, the
+  receiver MUST NOT accept the context and MUST send ERROR
+  `history-mismatch`. Unless the context is a takeover
+  ({{controller-transfer}}), the receiver treats the two contexts as a
+  fork, as described below.
 * A receiver that missed generations retrieves the missing controller
   messages from the controller's control flow, as the binding defines,
   and checks the chain across them. If it cannot retrieve them, it MAY
   accept the current context and records that the chain is unverified
-  between the two generations.
-* ACCEPT, REJECT, LEAVE, DECLARE, CANCEL, STATE_REQUEST, and
-  LOG_STATUS carry `context_hash`, the context hash of the latest
-  context the sender accepted. It is REQUIRED on ACCEPT and RECOMMENDED
-  on the others. A participant that receives a `context_hash` for a
-  generation it has accepted, and that differs from its own, sends
-  ERROR `history-mismatch` to the sender and to the controller.
+  between the two generations. A participant admitted to a dialog in
+  progress starts its chain at the first context it accepts.
+* Every control message a participant sends, except JOIN_REQUEST,
+  carries `context_hash`, the context hash of the context the sender
+  accepted at the message's `generation`. It is REQUIRED on ACCEPT and
+  RECOMMENDED on the others. A participant that receives a
+  `context_hash` for a generation it has accepted, and that differs
+  from its own, sends ERROR `history-mismatch` to the sender and to the
+  controller.
 
-Because every participant of a multi-party dialog receives the other
-participants' control messages, these echoes let each participant
-detect, without an out-of-band exchange, a controller that showed
-different participants different contexts at one generation. Two
-contexts that the controller signed for the same `dialog_id` and
-generation, with different context hashes, prove such a fork, unless
-one is a takeover by the alternate named in the context before it
-({{controller-transfer}}). A participant that holds such a pair MUST
-NOT act on later state changes from that controller and SHOULD hand
-both signed messages to the deployment's evidence mechanism
-({{records}}).
+In a binding where every participant receives the other participants'
+control messages, such as the MOQT binding, these echoes let each
+participant detect, without an out-of-band exchange, a controller that
+showed different participants different contexts at one generation.
+Two contexts for the same `dialog_id` and generation, each carrying a
+valid presentation of the controller ({{control-security}}), with
+different context hashes, prove such a fork, unless one is a takeover
+by the alternate named in the context before it
+({{controller-transfer}}). A participant that learns of a fork from an
+echo SHOULD obtain the other context, for example from the participant
+that echoed it. A participant that holds such a pair MUST NOT act on
+later state changes from that controller, treats the controller as
+unreachable ({{propagation}}), and SHOULD hand both messages to the
+deployment's evidence mechanism ({{records}}). Contexts sent without a
+presentation are not evidence of a fork.
 
-Each participant keeps the context hashes it accepted for as long as
-it can resume the dialog. The context hash of a TERMINATE context
-commits to the whole history of the dialog's participants, controllers,
-and lifetime, and, through `log_roots`, to its log.
+Each participant keeps the controller messages it accepted, or at
+least their context hashes, for as long as it can resume the dialog.
+The context hash of the last context of a dialog commits to the whole
+history of its participants, controllers, and lifetime, and, through
+`log_roots`, to its log.
 
 ## Participants {#participants}
 
@@ -1528,6 +1550,10 @@ in `alternate_controller_id` in the context they hold, and only after
 verifying its credentials. If a participant receives two different
 contexts for the same generation, one from the former controller and
 one a takeover by the alternate, it MUST accept the takeover. A
+participant that accepts a takeover context replaces the context it
+held at that generation, uses the takeover context's hash from then
+on, and does not report `history-mismatch` for an echo of the replaced
+context ({{dialog-history}}). A
 participant that has already accepted a later generation from the
 former controller rejects the takeover with ERROR `stale-generation`;
 an alternate that receives this withdraws, resynchronizes with
@@ -1678,15 +1704,16 @@ Control messages also carry the following type-specific members:
 * `segment`: The segment being started or ended ({{segments}}).
 * `scope`: The cancellation scope: `operation`, `subtree`, or `dialog`
   ({{cancellation}}).
-* `target`: The operation to cancel when `scope` is `operation`, or the
-  application operation an ERROR rejects. Its form is defined by the
-  transport binding ({{cancel-over-moqt}}).
+* `target`: The operation to cancel when `scope` is `operation`, the
+  application operation an ERROR rejects, or the flow whose log root
+  differs ({{log-roots}}). Its form is defined by the transport binding
+  ({{cancel-over-moqt}}).
 * `outcome`: One of `stopped`, `completed`, `partially-reversed`,
   `irreversible`, or `unknown`.
 * `last_accepted_generation`: The highest generation the sender has
   accepted from the controller, or -1 if it has accepted none.
-* `context_hash`: The context hash of the latest context the sender
-  accepted ({{dialog-history}}).
+* `context_hash`: The context hash of the context the sender accepted
+  at the message's `generation` ({{dialog-history}}).
 * `reason`: One of the values in {{table-error-reasons}}.
 * `positions`: A list of objects, each with `sender_id`, `flow`, and
   `accepted`, giving the accepted position for one flow
@@ -1886,9 +1913,16 @@ the generation. A participant MUST NOT include log content in it.
 
 The controller can commit the dialog's log to its history, so that
 the latest context hash covers what was said as well as who was
-present. Each checkpoint covers one reliable flow and is a Merkle tree
+present. Each log root covers one reliable flow and is a Merkle tree
 root, so that a single entry can later be proved to be in the dialog
 without disclosing the others.
+
+For log roots only, the control messages that each participant sends
+also form a reliable flow, as the binding defines, so that SEGMENT,
+DECLARE, CANCEL, and other control messages can be proved. Such a
+flow is not reported in LOG_STATUS or replayed ({{log-replay}}). A log
+root for the controller's own control flow covers only messages before
+the one that carries it.
 
 * The entry hash of a log entry is the SHA-256 {{RFC6234}} digest of
   the JSON Canonicalization Scheme serialization {{RFC8785}} of an
@@ -1896,8 +1930,8 @@ without disclosing the others.
   `content`, the base64url-encoded SHA-256 digest of the entry's
   content as the binding defines it.
 * The flow root of a flow up to a position is the Merkle Tree Hash of
-  {{Section 2.1.1 of RFC9162}} over the entry hashes of that flow's
-  entries, in position order, from its first entry up to and including
+  {{Section 2.1.1 of RFC9162}}, whose leaf inputs are the 32-byte entry
+  hashes of that flow's entries, in position order, from its first entry up to and including
   that position.
 * A log root in `log_roots` is an object with `sender_id`, `flow`,
   `position`, `size`, the number of entries covered, and `root`, the
@@ -1905,14 +1939,18 @@ without disclosing the others.
 
 The controller MAY include `log_roots` in any UPDATE, and SHOULD
 include it in TERMINATE for every reliable flow it consumes, so that
-the final context hash commits to the dialog's complete record.
-Entries in `loss-tolerant` flows are not covered.
+the final context hash commits to those flows. Once a context carries
+a log root for a flow, every later context carries a log root for that
+flow at the same or a higher position. Entries in `loss-tolerant`
+flows are not covered.
 
-A participant that consumes a flow named in `log_roots`, and the
-participant that sends it, compute the flow root over the entries they
-hold. If it differs, the participant sends ERROR `history-mismatch`
-naming the flow in `target`. A sender thereby detects its own flow
-being misattributed.
+A participant that consumes or sends a flow named in `log_roots`, and
+that holds every entry of the flow up to the named position, computes
+the flow root; a participant that does not hold them all does not
+check it. If the root differs, the participant sends ERROR
+`history-mismatch` with `in_reply_to` naming the message that carried
+the log root and `target` naming the flow. A sender thereby detects its
+own flow being misattributed.
 
 An inclusion proof ({{Section 2.1.3 of RFC9162}}) against a log root
 in a signed context shows that one entry, such as an authorization
@@ -2140,6 +2178,12 @@ The log of {{dialog-log}} maps onto MOQT without additional headers:
   otherwise.
 * Timestamps are not carried; a protocol binding that needs them
   carries them in its native messages.
+* For log roots ({{log-roots}}), a participant's `ctrl` track is also a
+  `reliable` flow, named by `track` alone, with each control message an
+  entry. In an entry hash, `flow` and `position` take the forms used in
+  `positions`, and an entry's content is the object payload as
+  published, after End-to-End Secure Objects protection
+  {{MOQ-SECURE-OBJECTS}} where it is applied.
 * A transformer publishes renderings under the namespace fields
   `("render", {source-id}, {source-track})` after its own agent-id,
   where `{source-track}` is a track the source publishes directly
@@ -2270,8 +2314,8 @@ participant publishes an object on any of its tracks.
 
 ### Updating a Dialog
 
-The controller changes the participant set or the expiration by
-publishing UPDATE on its `ctrl` track with the complete context at the
+The controller changes the participant set, the expiration, or the
+log roots by publishing UPDATE on its `ctrl` track with the complete context at the
 next generation. Participants request changes with JOIN_REQUEST or
 LEAVE; only the controller commits them. Parameter changes, such as
 adding a modality, are proposed in `parameters` on UPDATE, and each
@@ -2317,7 +2361,12 @@ PACE recovers from network and intermediary failures in several ways:
   which includes the controller's `ctrl` track, and sends STATE_REQUEST with its last
   accepted generation. It applies the controller's STATE only after
   authenticating the controller and checking that the generation is not
-  older than its last accepted one ({{generations}}). It then sends
+  older than its last accepted one ({{generations}}) and that the chain
+  verifies ({{dialog-history}}). To verify the chain across missed
+  generations, it FETCHes the controller's `ctrl` track from the
+  Location after the last control object it accepted, and, after a
+  takeover, the alternate's `ctrl` track. A controller serves its
+  `ctrl` objects with FETCH for the lifetime of the dialog. It then sends
   LOG_STATUS ({{log-replay}}) and fetches, on each content track, the
   objects after the accepted position it holds.
 * Join Fetch for Mid-Dialog Catch-Up: An agent joining a dialog in
@@ -2719,7 +2768,7 @@ except that a first message has no nonce to carry ({{first-message}}).
 PACE supports three presentation types, one for each kind of
 credential, and a verifier tells them apart by the JOSE `typ` header:
 
-| Presentation type | `typ` | Used with |
+| Presentation type | JOSE typ | Used with |
 |---|---|---|
 | Workload Proof Token {{WIMSE-WPT}} | `wpt+jwt` | WIMSE workload credentials |
 | Key Binding JWT {{RFC9901}} | `kb+jwt` | SD-JWT and SD-Card credentials |
@@ -2909,8 +2958,8 @@ Forks:
 
 Relays forward control messages unchanged, but transport security
 authenticates only the adjacent hop. PACE makes a dialog's own record
-tamper-evident: controller messages are signed, contexts form a hash
-chain ({{dialog-history}}), and log roots commit the log to that
+tamper-evident: controller messages carry signed presentations
+({{control-security}}), contexts form a hash chain ({{dialog-history}}), and log roots commit the log to that
 chain ({{log-roots}}). Participants can therefore detect a
 rewritten or forked history among themselves. They cannot detect a
 history that every participant, including the controller, agrees to
